@@ -8,7 +8,12 @@ Power delivery works either way, because the controller negotiates in its own fi
 
 ## Upstream status
 
-The driver is from Edward Blair's series *"Add ITE885x UCSI I2C transport driver"* (v3, 2026-08-29, linux-acpi / linux-usb). As of v7.3-rc4 it is **not merged**. The original patches are in [`upstream/`](upstream/), and `src/ucsi_ite.c` is byte-identical to patch 2/2.
+The driver is from Edward Blair's series *"Add ITE885x UCSI I2C transport driver"* (v3, 2026-08-29, linux-acpi / linux-usb). As of v7.3-rc4 it is **not merged**. The original patches are in [`upstream/`](upstream/). `src/ucsi_ite.c` is patch 2/2 plus the local changes listed below.
+
+### Local changes
+
+- **Firmware version (1.2).** At probe the driver reads the controller firmware version from register `0xB6` (two bytes, major then minor), the same read ASUS's PD update tool uses. It is logged (`ucsi_ite i2c-ITE8853:00: firmware 0206`) and exposed as `/sys/bus/i2c/devices/i2c-ITE8853:00/firmware_version` (`0206` = V0206, the release in ASUS's "4242 and PD-GX Firmware" package). A failed read is only a warning.
+- **Raw command file (1.3).** `/sys/kernel/debug/ucsi_ite/i2c-ITE8853:00/command` takes a UCSI command as a hex number and `response` shows the result (`cmd … ret … data <16 bytes>`). The UCSI core's own debugfs `command` file cannot return data on this chip: it asks for a 24-byte reply and the core rejects anything over 16 bytes for a PPM older than UCSI 2.0 (`EINVAL`). `read_message_in` also zero-fills instead of failing when asked for more than 16 bytes.
 
 Once a kernel you run ships `ucsi_ite` in-tree, **uninstall this package**. DKMS installs into `updates/`, which takes priority over the in-tree module.
 

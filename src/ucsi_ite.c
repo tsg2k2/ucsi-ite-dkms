@@ -7,6 +7,8 @@
  * ITE-specific offsets and signal events through a vendor interrupt register.
  */
 
+#include <linux/debugfs.h>
+#include <linux/seq_file.h>
 #include <linux/acpi.h>
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
@@ -19,6 +21,7 @@
 #define ITE_REG_MESSAGE_IN	0x88
 #define ITE_REG_CONTROL		0x98
 #define ITE_REG_INT_ACK		0xbc
+#define ITE_REG_FW_VERSION	0xb6
 #define ITE_REG_INT_STATUS	0xbd
 
 #define ITE_INT_VENDOR_ALERT	BIT(0)
@@ -40,6 +43,12 @@ struct ucsi_ite {
 	struct mutex received_lock;	/* Protects CCI and message_in */
 	u8 message_in[ITE_MESSAGE_IN_MAX_LEN];
 	u32 cci;
+	u8 fw_version[2];	/* major, minor; zero if the read failed */
+	struct dentry *dbg;
+	struct mutex dbg_lock;		/* Protects the dbg_* fields */
+	u64 dbg_cmd;
+	int dbg_ret;
+	u8 dbg_data[ITE_MESSAGE_IN_MAX_LEN];
 	bool registered;
 };
 
@@ -217,12 +226,18 @@ static int ucsi_ite_read_message_in(struct ucsi *ucsi, void *val, size_t len)
 {
 	struct ucsi_ite *ite = ucsi_get_drvdata(ucsi);
 
-	if (len > sizeof(ite->message_in))
-		return -EINVAL;
+	size_t n = min(len, sizeof(ite->message_in));
 
+	/*
+	 * The chip returns at most 16 bytes. Some callers (the UCSI debugfs
+	 * "command" file) pass a larger buffer; fill what exists and zero
+	 * the rest instead of failing the command.
+	 */
 	mutex_lock(&ite->received_lock);
-	memcpy(val, ite->message_in, len);
+	memcpy(val, ite->message_in, n);
 	mutex_unlock(&ite->received_lock);
+	if (len > n)
+		memset(val + n, 0, len - n);
 
 	return 0;
 }
@@ -283,9 +298,70 @@ static irqreturn_t ucsi_ite_irq(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
+static ssize_t firmware_version_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	struct ucsi_ite *ite = dev_get_drvdata(dev);
+
+	if (!ite->fw_version[0] && !ite->fw_version[1])
+		return -ENODATA;
+
+	return sysfs_emit(buf, "%02X%02X\n", ite->fw_version[0],
+			  ite->fw_version[1]);
+}
+static DEVICE_ATTR_RO(firmware_version);
+
+static struct attribute *ucsi_ite_attrs[] = {
+	&dev_attr_firmware_version.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(ucsi_ite);
+
+static struct dentry *ucsi_ite_dbg_root;
+
+/*
+ * Raw UCSI command access for diagnostics:
+ *   echo 0x20012 > /sys/kernel/debug/ucsi_ite/<dev>/command
+ *   cat /sys/kernel/debug/ucsi_ite/<dev>/response
+ * The UCSI core has its own debugfs "command" file, but it asks for a
+ * 24-byte reply and the core rejects that for a PPM older than UCSI 2.0,
+ * so no data-returning command can be issued through it on this chip.
+ */
+static int ucsi_ite_dbg_cmd_set(void *data, u64 val)
+{
+	struct ucsi_ite *ite = data;
+
+	mutex_lock(&ite->dbg_lock);
+	ite->dbg_cmd = val;
+	memset(ite->dbg_data, 0, sizeof(ite->dbg_data));
+	ite->dbg_ret = ucsi_send_command(ite->ucsi, val, ite->dbg_data,
+					 sizeof(ite->dbg_data));
+	mutex_unlock(&ite->dbg_lock);
+
+	return 0;
+}
+DEFINE_DEBUGFS_ATTRIBUTE(ucsi_ite_dbg_cmd_fops, NULL, ucsi_ite_dbg_cmd_set,
+			 "0x%llx\n");
+
+static int ucsi_ite_dbg_resp_show(struct seq_file *s, void *unused)
+{
+	struct ucsi_ite *ite = s->private;
+
+	mutex_lock(&ite->dbg_lock);
+	seq_printf(s, "cmd 0x%llx ret %d data %*ph\n", ite->dbg_cmd,
+		   ite->dbg_ret, (int)sizeof(ite->dbg_data), ite->dbg_data);
+	mutex_unlock(&ite->dbg_lock);
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(ucsi_ite_dbg_resp);
+
 static void ucsi_ite_destroy(void *data)
 {
 	struct ucsi_ite *ite = data;
+
+	debugfs_remove_recursive(ite->dbg);
+	ite->dbg = NULL;
 
 	if (ite->registered)
 		ucsi_unregister(ite->ucsi);
@@ -312,7 +388,23 @@ static int ucsi_ite_probe(struct i2c_client *client)
 	ite->client = client;
 	mutex_init(&ite->event_lock);
 	mutex_init(&ite->received_lock);
+	mutex_init(&ite->dbg_lock);
 	i2c_set_clientdata(client, ite);
+
+	/*
+	 * Firmware version, read the same way as the vendor flash tool: two
+	 * bytes, major then minor, shown as "0206" for V0206. Not fatal; the
+	 * UCSI interface works without it.
+	 */
+	ret = ucsi_ite_read(ite, ITE_REG_FW_VERSION, ite->fw_version,
+			    sizeof(ite->fw_version));
+	if (ret) {
+		memset(ite->fw_version, 0, sizeof(ite->fw_version));
+		dev_warn(dev, "firmware version read failed: %d\n", ret);
+	} else {
+		dev_info(dev, "firmware %02X%02X\n", ite->fw_version[0],
+			 ite->fw_version[1]);
+	}
 
 	ite->ucsi = ucsi_create(dev, &ucsi_ite_ops);
 	if (IS_ERR(ite->ucsi))
@@ -341,6 +433,13 @@ static int ucsi_ite_probe(struct i2c_client *client)
 				     "failed to register UCSI interface\n");
 
 	ite->registered = true;
+
+	ite->dbg = debugfs_create_dir(dev_name(dev), ucsi_ite_dbg_root);
+	debugfs_create_file("command", 0200, ite->dbg, ite,
+			    &ucsi_ite_dbg_cmd_fops);
+	debugfs_create_file("response", 0400, ite->dbg, ite,
+			    &ucsi_ite_dbg_resp_fops);
+
 	return 0;
 }
 
@@ -385,10 +484,29 @@ static struct i2c_driver ucsi_ite_driver = {
 		.name = "ucsi_ite",
 		.acpi_match_table = ucsi_ite_acpi_ids,
 		.pm = pm_sleep_ptr(&ucsi_ite_pm),
+		.dev_groups = ucsi_ite_groups,
 	},
 	.probe = ucsi_ite_probe,
 };
-module_i2c_driver(ucsi_ite_driver);
+
+static int __init ucsi_ite_init(void)
+{
+	int ret;
+
+	ucsi_ite_dbg_root = debugfs_create_dir("ucsi_ite", NULL);
+	ret = i2c_add_driver(&ucsi_ite_driver);
+	if (ret)
+		debugfs_remove_recursive(ucsi_ite_dbg_root);
+	return ret;
+}
+module_init(ucsi_ite_init);
+
+static void __exit ucsi_ite_exit(void)
+{
+	i2c_del_driver(&ucsi_ite_driver);
+	debugfs_remove_recursive(ucsi_ite_dbg_root);
+}
+module_exit(ucsi_ite_exit);
 
 MODULE_AUTHOR("Edward Blair <edward.blair@gmail.com>");
 MODULE_DESCRIPTION("UCSI I2C transport driver for ITE885x USB-C controllers");
