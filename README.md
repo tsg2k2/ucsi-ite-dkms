@@ -35,6 +35,7 @@ The driver includes the UCSI core's *private* header `drivers/usb/typec/ucsi/ucs
 |---|---|---|
 | 7.2 | `v7.2.6` (identical to `v7.2`) | ASUS ProArt X870E-Creator WIFI, `ITE8853`, 7.2.6 |
 | 7.3 | `v7.3-rc4` | build only; re-check against 7.3 final |
+| 7.4 | `v7.4` | loaded on 7.4.0, ports register |
 
 The build refuses a kernel if:
 
