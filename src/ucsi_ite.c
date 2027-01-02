@@ -14,6 +14,7 @@
 #include <linux/interrupt.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/workqueue.h>
 
 #include "ucsi.h"
 
@@ -29,6 +30,11 @@
 #define ITE_INT_MASK		(ITE_INT_VENDOR_ALERT | ITE_INT_CCI)
 
 #define ITE_MESSAGE_IN_MAX_LEN	0x10
+
+/* Consecutive failed event reads before the IRQ is given up */
+#define ITE_IRQ_FAIL_LIMIT	20
+/* ...and how long it then stays off before it is tried again */
+#define ITE_IRQ_REARM_MS	60000
 
 enum ucsi_ite_event {
 	ITE_EVENT_NONE,
@@ -50,6 +56,9 @@ struct ucsi_ite {
 	int dbg_ret;
 	u8 dbg_data[ITE_MESSAGE_IN_MAX_LEN];
 	bool registered;
+	/* Failed event reads in a row; IRQ thread, or the re-arm with it off */
+	unsigned int irq_fails;
+	struct delayed_work irq_rearm_work;
 };
 
 static int ucsi_ite_read(struct ucsi_ite *ite, u8 reg, void *val, size_t len)
@@ -287,15 +296,50 @@ static irqreturn_t ucsi_ite_irq(int irq, void *data)
 	int ret;
 
 	ret = ucsi_ite_process_event(ite, &cci);
+	if (ret < 0) {
+		/*
+		 * The event is still latched and the line still asserted, so
+		 * the interrupt fires again at once. Do not spin on a
+		 * controller that stopped answering.
+		 */
+		if (++ite->irq_fails == ITE_IRQ_FAIL_LIMIT) {
+			dev_warn(&ite->client->dev,
+				 "controller not answering, disabling the interrupt for %u s; connector changes will not be reported\n",
+				 ITE_IRQ_REARM_MS / 1000);
+			disable_irq_nosync(irq);
+			schedule_delayed_work(&ite->irq_rearm_work,
+					      msecs_to_jiffies(ITE_IRQ_REARM_MS));
+		}
+		return IRQ_HANDLED;
+	}
+
+	ite->irq_fails = 0;
 	if (ret == ITE_EVENT_NONE)
 		return IRQ_NONE;
-	if (ret < 0)
-		return IRQ_HANDLED;
 
 	if (ret == ITE_EVENT_CCI)
 		ucsi_notify_common(ite->ucsi, cci);
 
 	return IRQ_HANDLED;
+}
+
+/* A still latched event raises the interrupt again as soon as it is on */
+static void ucsi_ite_irq_rearm(struct work_struct *work)
+{
+	struct ucsi_ite *ite = container_of(to_delayed_work(work),
+					    struct ucsi_ite, irq_rearm_work);
+
+	dev_info(&ite->client->dev, "re-enabling the interrupt\n");
+	ite->irq_fails = 0;
+	enable_irq(ite->client->irq);
+}
+
+/* Runs before the IRQ is freed; the handler can no longer queue the re-arm */
+static void ucsi_ite_stop_rearm(void *data)
+{
+	struct ucsi_ite *ite = data;
+
+	disable_delayed_work_sync(&ite->irq_rearm_work);
 }
 
 static ssize_t firmware_version_show(struct device *dev,
@@ -389,6 +433,7 @@ static int ucsi_ite_probe(struct i2c_client *client)
 	mutex_init(&ite->event_lock);
 	mutex_init(&ite->received_lock);
 	mutex_init(&ite->dbg_lock);
+	INIT_DELAYED_WORK(&ite->irq_rearm_work, ucsi_ite_irq_rearm);
 	i2c_set_clientdata(client, ite);
 
 	/*
@@ -422,6 +467,10 @@ static int ucsi_ite_probe(struct i2c_client *client)
 					dev_name(dev), ite);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to request IRQ\n");
+
+	ret = devm_add_action_or_reset(dev, ucsi_ite_stop_rearm, ite);
+	if (ret)
+		return ret;
 
 	ret = ucsi_ite_process_event(ite, &cci);
 	if (ret < 0)

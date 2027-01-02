@@ -2,11 +2,12 @@
 # Install ucsi-ite as a DKMS module and load it.
 set -eu
 
+# Become root before the cd: a relative $0 must still resolve for sudo.
+[ "$(id -u)" -eq 0 ] || exec sudo "$0" "$@"
+
 cd "$(dirname "$0")"
 NAME=ucsi-ite
 VER=$(sed -n 's/^PACKAGE_VERSION="\(.*\)"/\1/p' src/dkms.conf)
-
-[ "$(id -u)" -eq 0 ] || exec sudo "$0" "$@"
 
 # Drop any other installed version first; they share the module name.
 for old in $(dkms status "$NAME" 2>/dev/null | sed -n "s|^$NAME/\([^,:]*\).*|\1|p" | sort -u); do
